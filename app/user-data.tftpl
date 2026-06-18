@@ -1,0 +1,77 @@
+#!/bin/bash
+set -ex
+
+DB_HOST="${db_host}"
+DB_NAME="${db_name}"
+DB_USER="${db_user}"
+DB_PASS="${db_pass}"
+ECR_URL="${ecr_url}"
+AWS_REGION="${aws_region}"
+APP_DOMAIN="${app_domain}"
+
+dnf update -y
+dnf install -y docker
+systemctl enable docker
+systemctl start docker
+
+cat > /home/ec2-user/Dockerfile << 'DOCKEREOF'
+${dockerfile}
+DOCKEREOF
+
+cat > /home/ec2-user/app.py << 'PYEOF'
+${app_py}
+PYEOF
+
+cd /home/ec2-user
+docker build -t cloudlab .
+
+aws ecr get-login-password --region "$AWS_REGION" | \
+  docker login --username AWS --password-stdin "$ECR_URL"
+
+docker tag cloudlab:latest "$ECR_URL":latest
+docker push "$ECR_URL":latest
+
+docker rm -f cloudlab 2>/dev/null || true
+docker run -d --name cloudlab -p 127.0.0.1:80:80 \
+  -e DB_HOST="$DB_HOST" \
+  -e DB_NAME="$DB_NAME" \
+  -e DB_USER="$DB_USER" \
+  -e DB_PASS="$DB_PASS" \
+  "$ECR_URL":latest
+
+curl -fsSL https://github.com/caddyserver/caddy/releases/latest/download/caddy_linux_amd64.tar.gz -o /tmp/caddy.tar.gz
+tar xzf /tmp/caddy.tar.gz -C /usr/bin/ caddy
+chmod +x /usr/bin/caddy
+
+mkdir -p /etc/caddy
+cat > /etc/caddy/Caddyfile << CADDYEOF
+$APP_DOMAIN {
+    reverse_proxy 127.0.0.1:80
+}
+CADDYEOF
+
+groupadd --system caddy 2>/dev/null || true
+useradd --system -g caddy -m -d /var/lib/caddy -s /sbin/nologin caddy 2>/dev/null || true
+
+cat > /etc/systemd/system/caddy.service << 'UNITEOF'
+[Unit]
+Description=Caddy
+Documentation=https://caddyserver.com/docs/
+After=network.target
+
+[Service]
+User=caddy
+Group=caddy
+ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile
+ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile
+TimeoutStopSec=5s
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+
+systemctl daemon-reload
+systemctl enable caddy
+systemctl start caddy
